@@ -1,6 +1,8 @@
 package bufio
 
 import (
+	"runtime"
+	"sync"
 	"syscall"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -11,16 +13,61 @@ import (
 
 const maxSpliceSize = 1 << 20
 
+// splicePipe is a pipe that moves data between two sockets without copying it.
+// Creating one costs five system calls and memory for maxSpliceSize worth of
+// page references, more than all the rest of relaying a short connection, so
+// they are kept for the next one.
+type splicePipe struct {
+	reader   int
+	writer   int
+	buffered int
+}
+
+// splicePipePool gives unused pipes up to the garbage collector, which closes
+// them.
+var splicePipePool sync.Pool
+
+func getSplicePipe() (*splicePipe, error) {
+	if pipe, loaded := splicePipePool.Get().(*splicePipe); loaded {
+		return pipe, nil
+	}
+	var pipeFDs [2]int
+	err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = unix.FcntlInt(uintptr(pipeFDs[0]), unix.F_SETPIPE_SZ, maxSpliceSize)
+	pipe := &splicePipe{reader: pipeFDs[0], writer: pipeFDs[1]}
+	runtime.SetFinalizer(pipe, (*splicePipe).close)
+	return pipe, nil
+}
+
+// putSplicePipe takes back a pipe that is no longer used, which may be nil. One
+// that still holds data of a failed connection is closed.
+func putSplicePipe(pipe *splicePipe) {
+	if pipe == nil {
+		return
+	}
+	if pipe.buffered != 0 {
+		runtime.SetFinalizer(pipe, nil)
+		pipe.close()
+		return
+	}
+	splicePipePool.Put(pipe)
+}
+
+func (p *splicePipe) close() {
+	_ = unix.Close(p.reader)
+	_ = unix.Close(p.writer)
+}
+
 func splice(source syscall.RawConn, sourceReader N.SyscallReader, destination syscall.RawConn, destinationWriter N.SyscallWriter, readCounters []N.CountFunc, writeCounters []N.CountFunc) (handed bool, n int64, err error) {
 	handed = true
-	var pipeFDs [2]int
-	err = unix.Pipe2(pipeFDs[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK)
+	pipe, err := getSplicePipe()
 	if err != nil {
 		return
 	}
-	defer unix.Close(pipeFDs[0])
-	defer unix.Close(pipeFDs[1])
-	_, _ = unix.FcntlInt(uintptr(pipeFDs[0]), unix.F_SETPIPE_SZ, maxSpliceSize)
+	defer func() { putSplicePipe(pipe) }()
 	var (
 		readN        int
 		readErr      error
@@ -29,20 +76,37 @@ func splice(source syscall.RawConn, sourceReader N.SyscallReader, destination sy
 		notFirstTime bool
 	)
 	readFunc := func(fd uintptr) (done bool) {
-		p0, p1 := unix.Splice(int(fd), nil, pipeFDs[1], nil, maxSpliceSize, unix.SPLICE_F_NONBLOCK)
+		if pipe == nil {
+			pipe, readErr = getSplicePipe()
+			if readErr != nil {
+				return true
+			}
+		}
+		p0, p1 := unix.Splice(int(fd), nil, pipe.writer, nil, maxSpliceSize, unix.SPLICE_F_NONBLOCK)
 		readN = int(p0)
 		readErr = p1
-		return readErr != unix.EAGAIN
+		if readErr == unix.EAGAIN {
+			// A connection that waits for data has no use for its pipe, and
+			// most connections are waiting.
+			putSplicePipe(pipe)
+			pipe = nil
+			return false
+		}
+		if readN > 0 {
+			pipe.buffered += readN
+		}
+		return true
 	}
 	writeFunc := func(fd uintptr) (done bool) {
 		for writeSize > 0 {
-			p0, p1 := unix.Splice(pipeFDs[0], nil, int(fd), nil, writeSize, unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
+			p0, p1 := unix.Splice(pipe.reader, nil, int(fd), nil, writeSize, unix.SPLICE_F_NONBLOCK|unix.SPLICE_F_MOVE)
 			writeN := int(p0)
 			writeErr = p1
 			if writeErr != nil {
 				return writeErr != unix.EAGAIN
 			}
 			writeSize -= writeN
+			pipe.buffered -= writeN
 		}
 		return true
 	}
@@ -59,9 +123,17 @@ func splice(source syscall.RawConn, sourceReader N.SyscallReader, destination sy
 				} else {
 					err = nil
 					if len(newBuffer) > 0 {
-						readN, readErr = unix.Write(pipeFDs[1], newBuffer)
+						if pipe == nil {
+							pipe, err = getSplicePipe()
+							if err != nil {
+								return
+							}
+						}
+						readN, readErr = unix.Write(pipe.writer, newBuffer)
 						if readErr != nil {
 							err = E.Cause(err, "write handled data")
+						} else {
+							pipe.buffered += readN
 						}
 					}
 				}

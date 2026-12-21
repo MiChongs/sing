@@ -28,6 +28,14 @@ type mmsghdr struct {
 	msgLen uint32
 }
 
+// initialPacketReadBatchWindow is how many datagrams a batch read waiter asks
+// the kernel for, and allocates buffers for, until its reads fill that window.
+// A session that sees a datagram now and then (DNS, keepalives, most UDP
+// sessions of a proxy) then holds a few buffers instead of a full batch: with
+// 16 KiB buffers a 64-slot batch is 1 MiB per readable socket. A busy socket
+// doubles the window on every full read and reaches the batch size in four.
+const initialPacketReadBatchWindow = 4
+
 type syscallPacketBatchReadWaiter struct {
 	rawConn      syscall.RawConn
 	connected    bool
@@ -43,7 +51,47 @@ type syscallPacketBatchReadWaiter struct {
 	names        []unix.RawSockaddrAny
 	iovecs       []unix.Iovec
 	msgvec       []mmsghdr
+	batchSize    int
+	window       int
 	options      N.ReadWaitOptions
+}
+
+// adaptWindow grows the read window after a read that filled it and shrinks it
+// after one that used no more than a quarter of it, releasing the buffers
+// beyond the new window.
+func (w *syscallPacketBatchReadWaiter) adaptWindow() {
+	switch {
+	case w.readN == w.window && w.window < w.batchSize:
+		w.window = min(w.window*2, w.batchSize)
+		w.sizeWindow()
+	case w.readN*4 <= w.window && w.window > initialPacketReadBatchWindow:
+		shrunk := max(w.window/2, initialPacketReadBatchWindow)
+		buf.ReleaseMulti(w.buffers[shrunk:w.window])
+		clear(w.buffers[shrunk:w.window])
+		w.window = shrunk
+		w.sizeWindow()
+	}
+}
+
+// sizeWindow sizes the per-read slices to the window. They grow with it, so a
+// waiter that never reads a burst never pays for a full batch of them.
+func (w *syscallPacketBatchReadWaiter) sizeWindow() {
+	w.buffers = resizeKeep(w.buffers, w.window)
+	if !w.connected {
+		w.destinations = resizeKeep(w.destinations, w.window)
+		w.names = resizeKeep(w.names, w.window)
+	}
+	w.iovecs = resizeKeep(w.iovecs, w.window)
+	w.msgvec = resizeKeep(w.msgvec, w.window)
+}
+
+func resizeKeep[T any](slice []T, length int) []T {
+	if cap(slice) >= length {
+		return slice[:length]
+	}
+	grown := make([]T, length)
+	copy(grown, slice)
+	return grown
 }
 
 func createSyscallPacketBatchReadWaiter(reader any) (N.PacketBatchReadWaiter, bool) {
@@ -78,13 +126,10 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 		options.BatchSize = DefaultPacketReadBatchSize
 	}
 	w.options = options
-	w.buffers = make([]*buf.Buffer, options.BatchSize)
-	if !w.connected {
-		w.destinations = make([]M.Socksaddr, options.BatchSize)
-		w.names = make([]unix.RawSockaddrAny, options.BatchSize)
-	}
-	w.iovecs = make([]unix.Iovec, options.BatchSize)
-	w.msgvec = make([]mmsghdr, options.BatchSize)
+	w.batchSize = options.BatchSize
+	w.window = min(initialPacketReadBatchWindow, options.BatchSize)
+	w.buffers, w.destinations, w.names, w.iovecs, w.msgvec = nil, nil, nil, nil, nil
+	w.sizeWindow()
 	w.readFunc = func(fd uintptr) (done bool) {
 		if w.probe {
 			w.probe = false
@@ -144,6 +189,9 @@ func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOp
 			if !w.connected {
 				w.destinations[i] = M.SocksaddrFromRawSockaddrAny(&w.names[i])
 			}
+		}
+		if w.readErr == nil {
+			w.adaptWindow()
 		}
 		return true
 	}

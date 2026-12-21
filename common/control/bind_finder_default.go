@@ -28,8 +28,16 @@ func (f *DefaultInterfaceFinder) Update() error {
 	if err != nil {
 		return err
 	}
+	addresses, err := interfaceAddressTable()
+	if err != nil {
+		return err
+	}
 	interfaces := make([]Interface, 0, len(netIfs))
 	for _, netIf := range netIfs {
+		if addresses != nil {
+			interfaces = append(interfaces, InterfaceFromNetAddrs(netIf, addresses[netIf.Index]))
+			continue
+		}
 		var iif Interface
 		iif, err = InterfaceFromNet(netIf)
 		if err != nil {

@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,4 +71,93 @@ func TestSplicePartialWriteCounters(t *testing.T) {
 	require.Equal(t, int64(consumed), readBytes)
 	require.Equal(t, int64(len(received)), writeBytes)
 	require.Equal(t, int64(len(received)), n)
+}
+
+func unixStreamPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+	socketPair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	var pair [2]*net.UnixConn
+	for i, descriptor := range socketPair {
+		file := os.NewFile(uintptr(descriptor), "splice-test")
+		conn, err := net.FileConn(file)
+		file.Close()
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		pair[i] = conn.(*net.UnixConn)
+	}
+	return pair[0], pair[1]
+}
+
+func TestSpliceKeepsNoPipeWhileWaiting(t *testing.T) {
+	const connections = 64
+	countPipes := func() (pipes int) {
+		entries, err := os.ReadDir("/proc/self/fd")
+		require.NoError(t, err)
+		for _, entry := range entries {
+			target, _ := os.Readlink("/proc/self/fd/" + entry.Name())
+			if strings.HasPrefix(target, "pipe:") {
+				pipes++
+			}
+		}
+		return
+	}
+	before := countPipes()
+	type relay struct{ input, output *net.UnixConn }
+	var relays []relay
+	results := make(chan error, connections)
+	for range connections {
+		input, source := unixStreamPair(t)
+		destination, output := unixStreamPair(t)
+		sourceRaw, err := source.SyscallConn()
+		require.NoError(t, err)
+		destinationRaw, err := destination.SyscallConn()
+		require.NoError(t, err)
+		relays = append(relays, relay{input, output})
+		go func() {
+			_, _, err := splice(sourceRaw, nil, destinationRaw, nil, nil, nil)
+			destination.CloseWrite()
+			results <- err
+		}()
+	}
+	for round := range 3 {
+		for index, relay := range relays {
+			message := []byte{byte(round), byte(index)}
+			_, err := relay.input.Write(message)
+			require.NoError(t, err)
+			received := make([]byte, len(message))
+			_, err = io.ReadFull(relay.output, received)
+			require.NoError(t, err)
+			require.Equal(t, message, received)
+		}
+	}
+	runtime.GC()
+	runtime.GC()
+	require.Eventually(t, func() bool {
+		return countPipes()-before < connections
+	}, 5*time.Second, 10*time.Millisecond, "every waiting relay holds a pipe")
+	for _, relay := range relays {
+		require.NoError(t, relay.input.CloseWrite())
+		require.NoError(t, <-results)
+		rest, err := io.ReadAll(relay.output)
+		require.NoError(t, err)
+		require.Empty(t, rest)
+	}
+}
+
+func TestSplicePipeWithDataIsNotReused(t *testing.T) {
+	pipe, err := getSplicePipe()
+	require.NoError(t, err)
+	_, err = unix.Write(pipe.writer, []byte("left over"))
+	require.NoError(t, err)
+	pipe.buffered = 9
+	putSplicePipe(pipe)
+	putSplicePipe(nil)
+	for range 8 {
+		next, err := getSplicePipe()
+		require.NoError(t, err)
+		require.NotSame(t, pipe, next)
+		_, err = unix.Read(next.reader, make([]byte, 1))
+		require.ErrorIs(t, err, unix.EAGAIN)
+		defer putSplicePipe(next)
+	}
 }
